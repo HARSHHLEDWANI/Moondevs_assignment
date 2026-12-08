@@ -11,6 +11,7 @@ import {
   type Language,
   type Section,
 } from "@/lib/schemas";
+import { ReleasePanel } from "./ReleasePanel";
 import { DescriptionCard, HashtagsCard, ResultsSkeleton, TagsCard, TitlesCard } from "./results";
 import { Field, inputClass, Segmented, ToastProvider } from "./ui";
 
@@ -296,6 +297,7 @@ function GeneratorInner() {
             />
             <HashtagsCard hashtags={result.hashtags} error={sectionError("hashtags")} onRegenerate={regenerate} busySection={busy} />
             <TagsCard tags={result.tags} busy={busy === "description"} />
+            <ReleasePanel result={result} title={result.titles[selectedTitle]?.text ?? result.titles[0].text} />
           </div>
         ) : (
           <EmptyState />
