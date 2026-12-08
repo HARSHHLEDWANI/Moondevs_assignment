@@ -84,6 +84,15 @@ export function processHashtags(raw: LlmOutput["hashtags"]): GenerateOutput["has
   return { primary, broad, niche };
 }
 
+/** How YouTube counts the tag field: separating commas, plus quotes around multi-word tags. */
+function tagCost(tag: string, isFirst: boolean): number {
+  return charCount(tag) + (isFirst ? 0 : 1) + (tag.includes(" ") ? 2 : 0);
+}
+
+export function tagsLength(tags: string[]): number {
+  return tags.reduce((sum, t, i) => sum + tagCost(t, i === 0), 0);
+}
+
 /** Tags are SEO keywords: no "#", no commas (YouTube splits on them), deduped, 500-char total. */
 export function processTags(raw: string[]): string[] {
   const seen = new Set<string>();
@@ -94,8 +103,7 @@ export function processTags(raw: string[]): string[] {
     if (!tag || charCount(tag) > 100) continue;
     const key = tag.toLocaleLowerCase();
     if (seen.has(key)) continue;
-    // YouTube counts the separating comma, and quotes around multi-word tags.
-    const cost = charCount(tag) + (out.length ? 1 : 0) + (tag.includes(" ") ? 2 : 0);
+    const cost = tagCost(tag, out.length === 0);
     if (total + cost > LIMITS.tagsTotal) continue;
     seen.add(key);
     out.push(tag);
