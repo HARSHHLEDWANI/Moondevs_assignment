@@ -18,8 +18,9 @@ import { assembleDescription, charCount, postProcess } from "./postprocess";
 
 // Current fast "flash" model per ai.google.dev/gemini-api/docs/models (checked Dec 2026).
 const DEFAULT_MODEL = "gemini-3.8-flash";
-// Previous-gen stable flash, used only for the retry when the primary is overloaded (503/5xx).
-const FALLBACK_MODEL = "gemini-3.6-flash";
+// Fallback chain for retries. Each model has its own overload behaviour and its own
+// free-tier quota (20 requests/day/model/project), so trying the next model really helps.
+const FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.5-flash-lite"];
 // Total time budget for all attempts; must stay under the route's maxDuration.
 const TOTAL_BUDGET_MS = 80_000;
 const MAX_CALL_MS = 50_000;
@@ -242,28 +243,29 @@ async function attempt(input: GenerateRequest, keys: SectionKey[], model: string
 
 /* ---------- Orchestration: retry + hedge ---------- */
 
-const MAX_CALLS = 3;
+const MAX_CALLS = 4; // fast failures (quota, 503) are cheap; the last model in the chain repeats
 // If the first call hasn't answered by now, start a second one in parallel ("hedged request").
 const HEDGE_AFTER_MS = 15_000;
 
 /**
- * Worth another try: bad output, overload (503), 5xx, slowness, and 404 (an unknown or retired
- * GEMINI_MODEL; the retry uses the known-good fallback model). Not worth it: quota 429, other 4xx, config.
+ * Worth another try (always on the NEXT model in the chain): bad output, slowness, overload (503),
+ * 5xx, quota 429 (quotas are per model), and 404 (an unknown or retired GEMINI_MODEL).
+ * Not worth it: other 4xx (bad request, invalid key) and missing config.
  */
 function isRetryable(err: unknown): boolean {
   if (!(err instanceof LlmError)) return false;
-  if (err.kind === "invalid_output" || err.kind === "timeout") return true;
+  if (err.kind === "invalid_output" || err.kind === "timeout" || err.kind === "quota") return true;
   const status = (err.cause as { status?: number } | undefined)?.status ?? 0;
   if (err.kind === "provider_busy") return status === 503;
   return err.kind === "provider" && (status >= 500 || status === 404);
 }
 
-
-/** Most useful error for the client: a hard failure (quota/config) > overload > timeout > bad output. */
+/** Most useful error for the client: config/hard failure > quota > overload > timeout > bad output. */
 function pickError(errors: unknown[]): unknown {
   const llm = errors.filter((e): e is LlmError => e instanceof LlmError);
   return (
     llm.find((e) => !isRetryable(e)) ??
+    llm.find((e) => e.kind === "quota") ??
     llm.find((e) => e.kind === "provider_busy" || e.kind === "provider") ??
     llm.find((e) => e.kind === "timeout") ??
     errors.at(-1)
@@ -272,14 +274,15 @@ function pickError(errors: unknown[]): unknown {
 
 /**
  * Validated generation with bounded retries and hedging (see lib/hedge.ts):
- * primary model first; on invalid output, overload or slowness the fallback model
- * runs too; first valid result wins. At most MAX_CALLS calls within TOTAL_BUDGET_MS.
+ * primary model first; on invalid output, overload, quota or slowness the next model in the chain
+ * runs (in parallel if the first is just slow); first valid result wins. At most MAX_CALLS calls within TOTAL_BUDGET_MS.
  */
 export function generatePackage(input: GenerateRequest): Promise<GenerateOutput> {
   const keys = sectionsFor(input.section);
   const primary = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
   return hedgedRun((model, signal) => attempt(input, keys, model, signal), {
-    models: [primary, FALLBACK_MODEL],
+    // One call per model, in order; duplicates removed if GEMINI_MODEL is already in the chain.
+    models: [...new Set([primary, ...FALLBACK_MODELS])],
     maxCalls: MAX_CALLS,
     hedgeAfterMs: HEDGE_AFTER_MS,
     budgetMs: TOTAL_BUDGET_MS,
