@@ -2,7 +2,7 @@
 
 **Turn a song or short-film idea into a ready-to-paste YouTube package (titles, description, hashtags and tags), then share a release page with the video embedded.**
 
-**Live:** https://YOUR-VERCEL-URL.vercel.app · Built for The Moon Devs studio-tool challenge.
+**Live:** https://moondevsassignment.vercel.app · Built for The Moon Devs studio-tool challenge.
 
 ![ReleaseKit generator](docs/generator.png)
 
