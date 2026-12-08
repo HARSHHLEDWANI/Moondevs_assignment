@@ -1,36 +1,117 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ReleaseKit
 
-## Getting Started
+**Turn a song or short-film idea into a ready-to-paste YouTube package (titles, description, hashtags and tags), then share a release page with the video embedded.**
 
-First, run the development server:
+**Live:** https://YOUR-VERCEL-URL.vercel.app · Built for The Moon Devs studio-tool challenge.
+
+![ReleaseKit generator](docs/generator.png)
+
+## Features
+
+- **Idea machine.** Enter a topic, the kind (song or short film), mood, language (English, हिन्दी in Devanagari, or Hinglish in Roman script), audience and artist. You get:
+  - **6–8 titles**, each written from a different angle (curiosity, emotional, keyword, story, bold). Each title has a live character count that turns amber above 60 and red above 100.
+  - **A description** split into hook, body, credits and CTA. The hook is shown as the "above the fold" part that viewers see before "…more", and there's a total counter out of 5,000.
+  - **Hashtags.** The 3 primary ones (YouTube shows these above the title) plus broad and niche tags, capped at 15.
+  - **Tags** for YouTube's SEO keyword field, capped at 500 characters.
+- **Regenerate one section** (titles, description or hashtags) without losing the others. The model sees the rest of the package so the new section stays consistent with it.
+- **Release page.** Pick a title, paste the YouTube link, and optionally add a cover image, credits and up to 4 links. This produces a shareable `/r/…` page with the video embedded, a blurred cover backdrop and proper link previews (Open Graph). **There's no database: the page's data lives in the URL.**
+- One-click example prompts, copy buttons everywhere, loading skeletons, friendly errors, keyboard-accessible and responsive.
+
+## Run locally
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
+cp .env.example .env.local     # then add your key
+npm run dev                    # http://localhost:3000
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+| Variable | Required | Notes |
+| --- | --- | --- |
+| `GEMINI_API_KEY` | yes | Server-only. Never prefix it with `NEXT_PUBLIC_`. Get one at [aistudio.google.com](https://aistudio.google.com/apikey). |
+| `GEMINI_MODEL` | no | Defaults to `gemini-3.8-flash`. If this model is overloaded, unknown or slow, the app falls back to `gemini-3.6-flash`. |
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+`npm run build` runs the TypeScript check and builds the app; `npm run lint` runs ESLint.
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+## Architecture
 
-## Learn More
+One Next.js 16 app (App Router), deployed on Vercel. There's no separate backend: the server side is a single Route Handler.
 
-To learn more about Next.js, take a look at the following resources:
+```
+Browser (Generator.tsx)
+  │  POST /api/generate  { topic, kind, language, …, section, previous? }
+  ▼
+route.ts ── same-origin JSON check → per-IP rate limit → zod-validate body (400 on failure)
+  │
+  ▼
+llm.ts ── build prompt → Gemini (JSON mode + response schema)
+  │        └─ hedge.ts: retry / fallback model / hedged parallel call, first valid result wins
+  │        └─ zod-validate model output → postprocess.ts (deterministic clean-up)
+  ▼
+validated JSON → UI.  "Make release page" → share.ts encodes → /r/<data> decodes, validates, renders
+```
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+| File | Role |
+| --- | --- |
+| `src/lib/schemas.ts` | Zod schemas and limits, shared by client and server (one source of truth). |
+| `src/lib/llm.ts` | Server-only (`import "server-only"`): prompts, the Gemini call, output validation. |
+| `src/lib/hedge.ts` | Pure retry and hedging logic, kept separate so it can be tested with fake calls. |
+| `src/lib/postprocess.ts` | Pure functions for char counts, hashtag and tag normalisation, and the 5,000-char cap. The UI uses the same functions, so its numbers always match the server's. |
+| `src/lib/share.ts`, `src/lib/youtube.ts` | Encoding/decoding the release payload, and the strict YouTube URL parser. |
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+### Why structured output + zod
 
-## Deploy on Vercel
+The model's reply is treated as untrusted input. Gemini runs in JSON mode with a response schema, which shapes the output. Zod then checks it, because a schema only shapes generation and doesn't guarantee anything; enums and lengths can still drift. After validation, the server recomputes everything that is mechanical instead of trusting the model:
+- title character counts, dropping titles over 100
+- hashtag normalisation: adds `#`, strips punctuation (Devanagari marks are kept), dedupes case-insensitively, caps at 15
+- tag rules
+- the 5,000-character description limit
+- removing `<` and `>`, which YouTube rejects
 
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
+If validation fails, the call is retried. The client never sees raw provider errors or stack traces; each failure type maps to a short, friendly message.
 
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.
+**Reliability.** While I was building this, `gemini-3.8-flash` often returned 503 "high demand", and latency swung between 10 and 50 seconds. So `hedge.ts` does three things:
+- It retries invalid output or a transient error (503, 5xx, timeout, unknown model) on a stable fallback model.
+- If the first call is still running after 15 seconds, it starts a second call in parallel (a "hedged request", the pattern from Google's *The Tail at Scale*). The first valid answer wins and the other call is aborted.
+- It caps everything at 3 calls inside an 80-second budget. A quota error (429) stops any new calls, but lets calls already in flight finish.
+
+### Why the release page lives in the URL, not a database
+
+The release page is a static view of data the user already has. Storing it would mean a database plus auth, spam handling and deletion, all of which are out of scope for a 4-hour build. Instead, the payload goes through four steps:
+1. It's validated with zod.
+2. It's serialised with `JSON.stringify`, using short keys.
+3. It's compressed with `lz-string`'s `compressToEncodedURIComponent`.
+4. The result becomes the path segment: `/r/<data>`.
+
+The page decodes the segment and validates it again. Anything malformed shows a friendly "This release link is invalid" page. The description is capped at 1,500 characters, which keeps a typical link to about 1 KB.
+
+Trade-offs: links can't be edited or taken down after they're shared, and anyone can craft one. That's why every field is validated again on decode and rendered as plain text, and why the page is `noindex`.
+
+### Security choices
+
+- **API key:** read only on the server (`process.env.GEMINI_API_KEY` in a `server-only` module). I checked the production build: neither the key name nor its value appears in `.next/static`.
+- **Inputs:** length-capped on the client (`maxLength`) and on the server (zod). The request body is capped at 64 KB. `previous` comes from the client, so it's validated like any other input.
+- **Rate limit:** 10 requests per minute per IP, kept in memory. On serverless this applies **per instance**, which is fine for a demo; production would use Redis or Upstash.
+- **Quota abuse:** the API only accepts `application/json` from its own origin. A cross-site form or `fetch` can't spend the Gemini quota, because it triggers a CORS preflight that the browser then fails.
+- **Release page XSS:** user text is rendered as text, never with `dangerouslySetInnerHTML`. Link and cover URLs must be `http:` or `https:`, so `javascript:` and `data:` are rejected when the link is built *and* when it's decoded. External links use `rel="noopener noreferrer"`. Video IDs must match `^[A-Za-z0-9_-]{11}$`, and the host check is exact, so `youtube.com.evil.com` fails.
+- **Headers:** a CSP that only allows `youtube-nocookie.com` frames, plus `frame-ancestors 'none'`, `object-src 'none'`, `nosniff` and a strict referrer policy. The embed uses `youtube-nocookie.com`.
+
+## YouTube constraints handled
+
+| Constraint | How ReleaseKit handles it |
+| --- | --- |
+| Titles truncate in search at about 60 chars; the hard limit is 100 | The prompt asks for 60 or fewer. The counter turns amber above 60 and red above 100. The server drops titles over 100. |
+| Only the first 1–2 description lines show before "…more" | A dedicated `hook` field, shown in the UI as "above the fold". |
+| Descriptions are limited to 5,000 chars | The server trims the body so that the full pasted text (including hashtags) fits. The live counter shows the total. |
+| More than 15 hashtags and YouTube ignores **all** of them | Capped at 15 after normalisation and dedupe. |
+| The first 3 description hashtags show above the title | `primary` holds exactly 3 and is highlighted. "Copy all" on the description puts the hashtags at the end. |
+| Hashtags can't contain spaces or punctuation | Normalised to letters, numbers and combining marks, so `#बारिशकीरात` works. |
+| The tag field has a 500-char limit, and commas split tags | Tags are cleaned, deduped and budgeted with YouTube's own counting rule (commas, plus quotes around multi-word tags). |
+| `<` and `>` aren't allowed in titles or descriptions | Stripped on the server. |
+
+## What I'd add next
+
+- **Channel-voice profile:** learn tone and formats from a channel's past uploads, and generate in that voice.
+- **Title A/B scoring:** score titles against real click-through data from the YouTube Analytics API.
+- **Auto-post on release:** post to Discord or Telegram when the video goes live.
+- **AI thumbnail concepts:** generate thumbnail ideas that match the chosen title.
+- **Saved release kits:** a small store for revisiting and editing past packages (and editable release pages).
