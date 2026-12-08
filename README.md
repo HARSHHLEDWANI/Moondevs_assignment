@@ -27,8 +27,8 @@ npm run dev                    # http://localhost:3000
 
 | Variable | Required | Notes |
 | --- | --- | --- |
-| `GEMINI_API_KEY` | yes | Server-only. Never prefix it with `NEXT_PUBLIC_`. Get one at [aistudio.google.com](https://aistudio.google.com/apikey). |
-| `GEMINI_MODEL` | no | Defaults to `gemini-3.8-flash`. If this model is overloaded, unknown or slow, the app falls back to `gemini-3.6-flash`. |
+| `GROQ_API_KEY` | yes | Server-only. Never prefix it with `NEXT_PUBLIC_`. Get one free at [console.groq.com/keys](https://console.groq.com/keys). |
+| `GROQ_MODEL` | no | Defaults to `openai/gpt-oss-120b`. If this model is rate-limited, overloaded, unknown or slow, the app falls back to `openai/gpt-oss-20b`. |
 
 `npm run build` runs the TypeScript check and builds the app; `npm run lint` runs ESLint.
 
@@ -43,7 +43,7 @@ Browser (Generator.tsx)
 route.ts ── same-origin JSON check → per-IP rate limit → zod-validate body (400 on failure)
   │
   ▼
-llm.ts ── build prompt → Gemini (JSON mode + response schema)
+llm.ts ── build prompt → Groq (strict JSON-schema structured output, plain fetch)
   │        └─ hedge.ts: retry / fallback model / hedged parallel call, first valid result wins
   │        └─ zod-validate model output → postprocess.ts (deterministic clean-up)
   ▼
@@ -53,14 +53,14 @@ validated JSON → UI.  "Make release page" → share.ts encodes → /r/<data> d
 | File | Role |
 | --- | --- |
 | `src/lib/schemas.ts` | Zod schemas and limits, shared by client and server (one source of truth). |
-| `src/lib/llm.ts` | Server-only (`import "server-only"`): prompts, the Gemini call, output validation. |
+| `src/lib/llm.ts` | Server-only (`import "server-only"`): prompts, the Groq call, output validation. |
 | `src/lib/hedge.ts` | Pure retry and hedging logic, kept separate so it can be tested with fake calls. |
 | `src/lib/postprocess.ts` | Pure functions for char counts, hashtag and tag normalisation, and the 5,000-char cap. The UI uses the same functions, so its numbers always match the server's. |
 | `src/lib/share.ts`, `src/lib/youtube.ts` | Encoding/decoding the release payload, and the strict YouTube URL parser. |
 
 ### Why structured output + zod
 
-The model's reply is treated as untrusted input. Gemini runs in JSON mode with a response schema, which shapes the output. Zod then checks it, because a schema only shapes generation and doesn't guarantee anything; enums and lengths can still drift. After validation, the server recomputes everything that is mechanical instead of trusting the model:
+The model's reply is treated as untrusted input. Groq runs in strict JSON-schema mode, which constrains generation to the schema's shape. Zod still checks it, because the schema can't express everything: strict mode doesn't document array-size limits, so "6–8 titles" and "exactly 3 primary hashtags" are enforced by zod, and lengths can still drift. After validation, the server recomputes everything that is mechanical instead of trusting the model:
 - title character counts, dropping titles over 100
 - hashtag normalisation: adds `#`, strips punctuation (Devanagari marks are kept), dedupes case-insensitively, caps at 15
 - tag rules
@@ -69,10 +69,10 @@ The model's reply is treated as untrusted input. Gemini runs in JSON mode with a
 
 If validation fails, the call is retried. The client never sees raw provider errors or stack traces; each failure type maps to a short, friendly message.
 
-**Reliability.** While I was building this, `gemini-3.8-flash` often returned 503 "high demand", and latency swung between 10 and 50 seconds. So `hedge.ts` does three things:
-- It retries invalid output or a transient error (503, 5xx, timeout, unknown model) on a stable fallback model.
-- If the first call is still running after 15 seconds, it starts a second call in parallel (a "hedged request", the pattern from Google's *The Tail at Scale*). The first valid answer wins and the other call is aborted.
-- It caps everything at 3 calls inside an 80-second budget. A quota error (429) stops any new calls, but lets calls already in flight finish.
+**Reliability.** I started on Gemini. During the build its flash model kept returning 503 "high demand", and the free tier (20 requests per day per model) ran out during testing, so I moved to Groq. Groq's API is OpenAI-compatible, so it's called with plain `fetch` and needs no SDK. Because the retry logic sits in a provider-agnostic `hedge.ts`, the switch only touched `llm.ts`. `hedge.ts` does three things:
+- It retries invalid output or a transient error (rate limit, 503, 5xx, timeout, unknown model) on the next model in the chain. Rate limits are per model, so the next model is a real second chance.
+- If the first call is still running after 8 seconds, it starts a second call in parallel (a "hedged request", the pattern from Google's *The Tail at Scale*). The first valid answer wins and the other call is aborted.
+- It caps everything at 4 calls inside a 45-second budget. A hard error (invalid key, bad request) stops any new calls, but lets calls already in flight finish.
 
 ### Why the release page lives in the URL, not a database
 
@@ -88,10 +88,10 @@ Trade-offs: links can't be edited or taken down after they're shared, and anyone
 
 ### Security choices
 
-- **API key:** read only on the server (`process.env.GEMINI_API_KEY` in a `server-only` module). I checked the production build: neither the key name nor its value appears in `.next/static`.
+- **API key:** read only on the server (`process.env.GROQ_API_KEY` in a `server-only` module). I checked the production build: neither the key name nor its value appears in `.next/static`.
 - **Inputs:** length-capped on the client (`maxLength`) and on the server (zod). The request body is capped at 64 KB. `previous` comes from the client, so it's validated like any other input.
 - **Rate limit:** 10 requests per minute per IP, kept in memory. On serverless this applies **per instance**, which is fine for a demo; production would use Redis or Upstash.
-- **Quota abuse:** the API only accepts `application/json` from its own origin. A cross-site form or `fetch` can't spend the Gemini quota, because it triggers a CORS preflight that the browser then fails.
+- **Quota abuse:** the API only accepts `application/json` from its own origin. A cross-site form or `fetch` can't spend the LLM quota, because it triggers a CORS preflight that the browser then fails.
 - **Release page XSS:** user text is rendered as text, never with `dangerouslySetInnerHTML`. Link and cover URLs must be `http:` or `https:`, so `javascript:` and `data:` are rejected when the link is built *and* when it's decoded. External links use `rel="noopener noreferrer"`. Video IDs must match `^[A-Za-z0-9_-]{11}$`, and the host check is exact, so `youtube.com.evil.com` fails.
 - **Headers:** a CSP that only allows `youtube-nocookie.com` frames, plus `frame-ancestors 'none'`, `object-src 'none'`, `nosniff` and a strict referrer policy. The embed uses `youtube-nocookie.com`.
 

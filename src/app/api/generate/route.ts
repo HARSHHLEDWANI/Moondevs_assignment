@@ -2,8 +2,8 @@ import { generatePackage, LlmError, type LlmErrorKind } from "@/lib/llm";
 import { clientIp, rateLimit } from "@/lib/rate-limit";
 import { formatZodError, GenerateInputSchema } from "@/lib/schemas";
 
-// Room for the LLM time budget (80s across both attempts, see llm.ts) plus overhead.
-export const maxDuration = 90;
+// Room for the LLM time budget (45s across all attempts, see llm.ts) plus overhead.
+export const maxDuration = 60;
 
 const MAX_BODY_BYTES = 64 * 1024;
 
@@ -25,7 +25,7 @@ const LLM_ERRORS: Record<LlmErrorKind, [number, string]> = {
 };
 
 /**
- * Only our own pages may call this endpoint (it spends our Gemini quota).
+ * Only our own pages may call this endpoint (it spends our LLM quota).
  * - Requiring application/json makes any cross-origin browser call a CORS-preflighted
  *   request, which fails because we send no CORS headers.
  * - If the browser sends an Origin header, it must match this host.

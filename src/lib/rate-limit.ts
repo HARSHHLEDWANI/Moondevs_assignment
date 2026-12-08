@@ -6,7 +6,7 @@ import "server-only";
  * On serverless (Vercel) each function instance has its own memory, so this
  * limit applies per instance, not globally, and resets on cold starts. That is
  * fine for a demo: it stops accidental hammering and casual abuse of the
- * Gemini key. A production version would use a shared store (Redis/Upstash).
+ * LLM key. A production version would use a shared store (Redis/Upstash).
  */
 
 const WINDOW_MS = 60_000;
