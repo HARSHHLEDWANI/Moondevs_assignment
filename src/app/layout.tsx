@@ -30,7 +30,19 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       lang="en"
       className={`${geistSans.variable} ${geistMono.variable} ${instrumentSerif.variable} h-full antialiased`}
     >
-      <body className="min-h-full flex flex-col font-sans">{children}</body>
+      <body className="min-h-full flex flex-col font-sans">
+        {children}
+        <footer className="border-t border-border/60 px-4 py-6 text-center text-xs text-muted">
+          Built by Harsh Ledwani ·{" "}
+          <a href="https://github.com/HARSHHLEDWANI" target="_blank" rel="noopener noreferrer" className="underline-offset-4 hover:text-fg hover:underline">
+            GitHub
+          </a>{" "}
+          ·{" "}
+          <a href="https://harsh-ledwani.vercel.app" target="_blank" rel="noopener noreferrer" className="underline-offset-4 hover:text-fg hover:underline">
+            Portfolio
+          </a>
+        </footer>
+      </body>
     </html>
   );
 }

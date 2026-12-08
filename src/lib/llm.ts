@@ -13,6 +13,7 @@ import {
   type GenerateRequest,
   type LlmOutput,
 } from "./schemas";
+import { hedgedRun } from "./hedge";
 import { assembleDescription, charCount, postProcess } from "./postprocess";
 
 // Current fast "flash" model per ai.google.dev/gemini-api/docs/models (checked Dec 2026).
@@ -23,7 +24,7 @@ const FALLBACK_MODEL = "gemini-3.6-flash";
 const TOTAL_BUDGET_MS = 80_000;
 const MAX_CALL_MS = 50_000;
 
-export type LlmErrorKind = "config" | "timeout" | "provider_busy" | "provider" | "invalid_output";
+export type LlmErrorKind = "config" | "quota" | "timeout" | "provider_busy" | "provider" | "invalid_output";
 
 /** Error with a safe, client-facing kind. The raw cause is only ever logged server-side. */
 export class LlmError extends Error {
@@ -195,19 +196,21 @@ async function callGemini(
       throw new LlmError("timeout", "Gemini request timed out or was cancelled", { cause: err });
     }
     const status = (err as { status?: number })?.status;
-    if (status === 429 || status === 503) {
-      throw new LlmError("provider_busy", `Gemini busy (${status})`, { cause: err });
+    if (status === 429) throw new LlmError("quota", "Gemini quota exceeded (429)", { cause: err });
+    if (status === 503) {
+      throw new LlmError("provider_busy", "Gemini overloaded (503)", { cause: err });
     }
     throw new LlmError("provider", `Gemini call failed (${status ?? "unknown"})`, { cause: err });
   }
 }
 
 /** Parse + zod-validate raw text, merge with `previous`, post-process. Returns null if invalid. */
-function validate(text: string | undefined, input: GenerateRequest, keys: SectionKey[]): GenerateOutput | null {
+export function parseModelOutput(text: string | undefined, input: GenerateRequest, keys: SectionKey[]): GenerateOutput | null {
   if (!text) return null;
   let json: unknown;
   try {
-    json = JSON.parse(text);
+    // JSON mode should return bare JSON, but tolerate a ```json fence rather than burn a retry.
+    json = JSON.parse(text.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, "$1"));
   } catch {
     return null;
   }
@@ -232,7 +235,7 @@ function validate(text: string | undefined, input: GenerateRequest, keys: Sectio
 
 /** One model call, validated. Throws LlmError("invalid_output") if the model's JSON doesn't pass. */
 async function attempt(input: GenerateRequest, keys: SectionKey[], model: string, signal: AbortSignal) {
-  const result = validate(await callGemini(input, keys, model, signal), input, keys);
+  const result = parseModelOutput(await callGemini(input, keys, model, signal), input, keys);
   if (!result) throw new LlmError("invalid_output", `Output from ${model} failed validation`);
   return result;
 }
@@ -243,84 +246,47 @@ const MAX_CALLS = 3;
 // If the first call hasn't answered by now, start a second one in parallel ("hedged request").
 const HEDGE_AFTER_MS = 15_000;
 
-/** Worth another try: bad output, overload (503), 5xx, slowness. Not worth it: quota 429, 4xx, config. */
+/**
+ * Worth another try: bad output, overload (503), 5xx, slowness, and 404 (an unknown or retired
+ * GEMINI_MODEL; the retry uses the known-good fallback model). Not worth it: quota 429, other 4xx, config.
+ */
 function isRetryable(err: unknown): boolean {
   if (!(err instanceof LlmError)) return false;
   if (err.kind === "invalid_output" || err.kind === "timeout") return true;
-  const status = (err.cause as { status?: number } | undefined)?.status;
-  return (err.kind === "provider_busy" && status === 503) || (err.kind === "provider" && (status ?? 0) >= 500);
+  const status = (err.cause as { status?: number } | undefined)?.status ?? 0;
+  if (err.kind === "provider_busy") return status === 503;
+  return err.kind === "provider" && (status >= 500 || status === 404);
+}
+
+
+/** Most useful error for the client: a hard failure (quota/config) > overload > timeout > bad output. */
+function pickError(errors: unknown[]): unknown {
+  const llm = errors.filter((e): e is LlmError => e instanceof LlmError);
+  return (
+    llm.find((e) => !isRetryable(e)) ??
+    llm.find((e) => e.kind === "provider_busy" || e.kind === "provider") ??
+    llm.find((e) => e.kind === "timeout") ??
+    errors.at(-1)
+  );
 }
 
 /**
- * Generate with validation and bounded retries:
- * - call the primary model; on invalid output or a transient error, retry (on the fallback model)
- * - if a call is slow, hedge by starting the next one in parallel; the first valid result wins
- *   and the others are aborted
- * - at most MAX_CALLS calls, all inside TOTAL_BUDGET_MS
+ * Validated generation with bounded retries and hedging (see lib/hedge.ts):
+ * primary model first; on invalid output, overload or slowness the fallback model
+ * runs too; first valid result wins. At most MAX_CALLS calls within TOTAL_BUDGET_MS.
  */
 export function generatePackage(input: GenerateRequest): Promise<GenerateOutput> {
   const keys = sectionsFor(input.section);
   const primary = process.env.GEMINI_MODEL?.trim() || DEFAULT_MODEL;
-  const models = [primary, FALLBACK_MODEL, FALLBACK_MODEL];
-  const deadline = Date.now() + TOTAL_BUDGET_MS;
-
-  return new Promise((resolve, reject) => {
-    const controllers: AbortController[] = [];
-    const errors: unknown[] = [];
-    let launched = 0;
-    let failed = 0;
-    let done = false;
-
-
-    const finish = () => {
-      done = true;
-      clearTimeout(hedgeTimer);
-      controllers.forEach((c) => c.abort());
-    };
-
-    const fail = () => {
-      finish();
-      // Most useful error for the client: overload beats timeout beats bad output.
-      const kinds = errors.filter((e): e is LlmError => e instanceof LlmError);
-      reject(
-        kinds.find((e) => !isRetryable(e)) ??
-          kinds.find((e) => e.kind === "provider_busy" || e.kind === "provider") ??
-          kinds.find((e) => e.kind === "timeout") ??
-          errors.at(-1),
-      );
-    };
-
-    const launch = () => {
-      if (done || launched >= MAX_CALLS) return false;
-      const remaining = deadline - Date.now();
-      if (remaining < 8_000) return false;
-      const model = models[launched];
-      const n = ++launched;
-      const ac = new AbortController();
-      controllers.push(ac);
-      const signal = AbortSignal.any([ac.signal, AbortSignal.timeout(Math.min(MAX_CALL_MS, remaining))]);
-      attempt(input, keys, model, signal).then(
-        (result) => {
-          if (done) return;
-          if (n > 1) console.info(`[llm] call #${n} (${model}) won`);
-          finish();
-          resolve(result);
-        },
-        (err: unknown) => {
-          if (done) return;
-          failed++;
-          errors.push(err);
-          console.warn(`[llm] call #${n} (${model}) failed: ${err instanceof LlmError ? err.message : String(err)}`);
-          if (!isRetryable(err)) return fail();
-          launch();
-          if (failed === launched) fail(); // nothing left in flight and nothing new launched
-        },
-      );
-      return true;
-    };
-
-    launch();
-    // Only read inside async callbacks, so it is initialised before any use.
-    const hedgeTimer = setTimeout(launch, HEDGE_AFTER_MS);
+  return hedgedRun((model, signal) => attempt(input, keys, model, signal), {
+    models: [primary, FALLBACK_MODEL],
+    maxCalls: MAX_CALLS,
+    hedgeAfterMs: HEDGE_AFTER_MS,
+    budgetMs: TOTAL_BUDGET_MS,
+    maxCallMs: MAX_CALL_MS,
+    minCallMs: 8_000,
+    isRetryable,
+    pickError,
+    log: (m) => console.warn(`[llm] ${m}`),
   });
 }

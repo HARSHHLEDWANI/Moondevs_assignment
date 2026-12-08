@@ -19,11 +19,36 @@ const LLM_ERRORS: Record<LlmErrorKind, [number, string]> = {
   config: [500, "The generator isn't configured yet. Please try again later."],
   timeout: [504, "The AI took too long to respond. Please try again."],
   provider_busy: [503, "The AI service is busy right now. Please try again in a minute."],
+  quota: [503, "The demo has hit its AI usage limit for now. Please try again a bit later."],
   provider: [502, "The AI service had a problem. Please try again."],
   invalid_output: [502, "The AI returned an unusable result. Please try again."],
 };
 
+/**
+ * Only our own pages may call this endpoint (it spends our Gemini quota).
+ * - Requiring application/json makes any cross-origin browser call a CORS-preflighted
+ *   request, which fails because we send no CORS headers.
+ * - If the browser sends an Origin header, it must match this host.
+ * Non-browser clients (curl) can still call it; the rate limiter covers those.
+ */
+function isAllowedCaller(request: Request): boolean {
+  const contentType = request.headers.get("content-type") ?? "";
+  if (!contentType.toLowerCase().startsWith("application/json")) return false;
+  const origin = request.headers.get("origin");
+  if (!origin) return true;
+  try {
+    const host = request.headers.get("x-forwarded-host") ?? request.headers.get("host");
+    return new URL(origin).host === host;
+  } catch {
+    return false;
+  }
+}
+
 export async function POST(request: Request) {
+  if (!isAllowedCaller(request)) {
+    return error(403, "Requests must come from the ReleaseKit app with a JSON body.");
+  }
+
   const limit = rateLimit(clientIp(request.headers));
   if (!limit.ok) {
     return error(

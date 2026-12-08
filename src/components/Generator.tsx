@@ -275,7 +275,10 @@ function GeneratorInner() {
       </div>
 
       {/* ---------- Results ---------- */}
-      <div ref={resultsRef} className="min-w-0 scroll-mt-6" aria-live="polite">
+      <p className="sr-only" role="status">
+        {busy ? "Generating, please wait." : result ? "Release kit ready." : ""}
+      </p>
+      <div ref={resultsRef} className="min-w-0 scroll-mt-6">
         {loadingAll ? (
           <ResultsSkeleton />
         ) : result ? (

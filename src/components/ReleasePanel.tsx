@@ -10,6 +10,8 @@ type LinkRow = { label: string; url: string };
 type Errors = Partial<Record<"title" | "youtube" | "cover" | "credits" | `link${number}`, string>>;
 
 const LINK_PLACEHOLDERS = ["Spotify", "Instagram", "Apple Music", "Website"];
+// inputClass has w-full, which would override the fixed widths in the link row.
+const rowInputClass = inputClass.replace("w-full ", "");
 
 /** Friendly default label from a URL's host, e.g. open.spotify.com -> "Spotify". */
 function labelFromUrl(url: string): string {
@@ -163,7 +165,7 @@ export function ReleasePanel({ result, title: selectedTitle }: { result: Generat
                 <div className="flex gap-2">
                   <input
                     aria-label={`Link ${i + 1} label`}
-                    className={`${inputClass} w-28 shrink-0 sm:w-36`}
+                    className={`${rowInputClass} w-28 shrink-0 sm:w-36`}
                     value={row.label}
                     maxLength={RELEASE_LIMITS.linkLabel}
                     placeholder={LINK_PLACEHOLDERS[i]}
@@ -174,7 +176,7 @@ export function ReleasePanel({ result, title: selectedTitle }: { result: Generat
                     aria-label={`Link ${i + 1} URL`}
                     type="url"
                     inputMode="url"
-                    className={`${inputClass} min-w-0 flex-1`}
+                    className={`${rowInputClass} min-w-0 flex-1`}
                     value={row.url}
                     maxLength={RELEASE_LIMITS.url}
                     placeholder="https://…"
